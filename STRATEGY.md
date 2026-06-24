@@ -62,5 +62,5 @@ IaC + shell, no unit-test framework. Validate in place:
 - [x] Step 4 — stop.sh — completed 2026-06-24
 - [x] Step 5 — status.sh — completed 2026-06-24
 - [x] Step 6 — README.md — completed 2026-06-24
-- [x] Validation — shellcheck clean; YAML structural check passed; `aws ... validate-template`
-      deferred (no AWS creds in this env — runs server-side on first deploy) — 2026-06-24
+- [x] Validation — shellcheck clean; YAML structural check passed; `aws cloudformation
+      validate-template` (server-side, af-south-1) PASSED — 2026-06-24
