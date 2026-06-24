@@ -1,0 +1,194 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Stirling-PDF on AWS Fargate, cost-optimized for occasional use.
+  Scale-to-zero (no service runs idle), no ALB, no NAT Gateway. Tasks are
+  launched on demand with a public IP and reachable on HTTP:8080 from an
+  allowed IP only. Idle cost is ~$0; running cost is a few cents per session.
+
+Parameters:
+  AllowedCidr:
+    Type: String
+    Description: >-
+      CIDR allowed to reach Stirling-PDF on port 8080. Use your own public IP
+      as /32 (deploy.sh sets this automatically). Example: 1.2.3.4/32
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
+    ConstraintDescription: Must be a valid CIDR, e.g. 1.2.3.4/32
+
+  ContainerImage:
+    Type: String
+    Default: docker.stirlingpdf.com/stirlingtools/stirling-pdf:latest
+    Description: Stirling-PDF container image to run.
+
+  TaskCpu:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["512", "1024", "2048", "4096"]
+    Description: >-
+      Fargate vCPU units (1024 = 1 vCPU). More CPU finishes tasks faster at
+      near-identical cost due to per-second billing.
+
+  TaskMemory:
+    Type: String
+    Default: "4096"
+    Description: >-
+      Fargate memory (MiB). Must be valid for the chosen CPU. Stirling-PDF
+      needs >= 2048; 4096 recommended for OCR on large documents.
+
+  LogRetentionDays:
+    Type: Number
+    Default: 3
+    Description: CloudWatch Logs retention in days (kept short to minimize cost).
+
+  ContainerPort:
+    Type: Number
+    Default: 8080
+    Description: Port Stirling-PDF listens on.
+
+Resources:
+  # ---------- Networking (public subnet, no NAT) ----------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-vpc"
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-igw"
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.0.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public"
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-public-rt"
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref PublicRouteTable
+
+  # ---------- Security ----------
+  ServiceSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "${AWS::StackName} - Stirling-PDF access"
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: !Ref ContainerPort
+          ToPort: !Ref ContainerPort
+          CidrIp: !Ref AllowedCidr
+          Description: HTTP access to Stirling-PDF from allowed IP
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-sg"
+
+  # ---------- Logging ----------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${AWS::StackName}"
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------- ECS ----------
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Sub "${AWS::StackName}-cluster"
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub "${AWS::StackName}"
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ContainerDefinitions:
+        - Name: stirling-pdf
+          Image: !Ref ContainerImage
+          Essential: true
+          PortMappings:
+            - ContainerPort: !Ref ContainerPort
+              Protocol: tcp
+          Environment:
+            - Name: DISABLE_ADDITIONAL_FEATURES
+              Value: "true"
+            - Name: SYSTEM_DEFAULTLOCALE
+              Value: en-US
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: stirling
+
+Outputs:
+  ClusterName:
+    Description: ECS cluster name
+    Value: !Ref Cluster
+  TaskDefinitionArn:
+    Description: Task definition ARN (family:revision)
+    Value: !Ref TaskDefinition
+  SubnetId:
+    Description: Public subnet the task runs in
+    Value: !Ref PublicSubnet
+  SecurityGroupId:
+    Description: Security group for the task
+    Value: !GetAtt ServiceSecurityGroup.GroupId
+  ContainerPort:
+    Description: Port Stirling-PDF listens on
+    Value: !Ref ContainerPort

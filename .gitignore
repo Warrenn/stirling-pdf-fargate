@@ -1,0 +1,9 @@
+# macOS
+.DS_Store
+
+# Playwright / test artifacts
+.pw-artifacts/
+
+# Local env overrides
+*.local
+.env
